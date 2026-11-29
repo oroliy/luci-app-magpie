@@ -1,0 +1,128 @@
+name: Package official Magpie releases
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '12 */6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: official-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  upstream:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      digest: ${{ steps.release.outputs.digest }}
+      build: ${{ steps.release.outputs.build }}
+    steps:
+      - name: Find the latest official release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api repos/yetone/magpie/releases/latest > release.json
+          tag=$(jq -r '.tag_name' release.json)
+          [[ "$tag" =~ ^v[0-9]+(\.[0-9]+)+$ ]] || { echo "Invalid upstream tag" >&2; exit 1; }
+          digest=$(jq -r '.assets[] | select(.name == "magpie-cli-linux-arm64") | .digest' release.json)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Missing upstream asset digest" >&2; exit 1; }
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "digest=${digest#sha256:}" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --json assets -q '.assets | length' 2>/dev/null | grep -qx '[5-9][0-9]*'; then
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: upstream
+    if: needs.upstream.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: bcm27xx/bcm2711
+            arch: aarch64_cortex-a72
+            release: 24.10.5
+            sdk: openwrt-sdk-24.10.5-bcm27xx-bcm2711_gcc-13.3.0_musl.Linux-x86_64.tar.zst
+            sha256: cb5963f0595a64f5d75f552c3a8db6623e90e524bc50b06627c893b2421eba22
+          - target: bcm27xx/bcm2710
+            arch: aarch64_cortex-a53
+            release: 25.12.0
+            sdk: openwrt-sdk-25.12.0-bcm27xx-bcm2710_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            sha256: 88bd8c4969f6615110500fbed32790309c606ff136d680d12d1886208e7636a5
+          - target: armsr/armv8
+            arch: aarch64_generic
+            release: 25.12.0
+            sdk: openwrt-sdk-25.12.0-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+            sha256: 407f30aae17ca93a65260249f1f5f8ae83efc9393360c9a98e575e65c5b8392e
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SDK prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential file gawk gettext git libncurses-dev libssl-dev python3 python3-setuptools rsync unzip wget zlib1g-dev zstd
+      - name: Download and verify SDK and official binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+          SDK: ${{ matrix.sdk }}
+          SDK_SHA: ${{ matrix.sha256 }}
+          OPENWRT_RELEASE: ${{ matrix.release }}
+          VERSION: ${{ needs.upstream.outputs.version }}
+          BINARY_SHA: ${{ needs.upstream.outputs.digest }}
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 "https://downloads.openwrt.org/releases/$OPENWRT_RELEASE/targets/$TARGET/$SDK" -o "$RUNNER_TEMP/sdk.tar.zst"
+          echo "$SDK_SHA  $RUNNER_TEMP/sdk.tar.zst" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/sdk"
+          tar --zstd -xf "$RUNNER_TEMP/sdk.tar.zst" -C "$RUNNER_TEMP/sdk" --strip-components=1
+          curl -fL --retry 3 "https://github.com/yetone/magpie/releases/download/v$VERSION/magpie-cli-linux-arm64" -o "$RUNNER_TEMP/magpie"
+          echo "$BINARY_SHA  $RUNNER_TEMP/magpie" | sha256sum -c -
+          gh attestation verify "$RUNNER_TEMP/magpie" -R yetone/magpie-releases
+      - name: Package the official binary
+        env:
+          VERSION: ${{ needs.upstream.outputs.version }}
+        run: bash scripts/package.sh "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/magpie" "$VERSION" "$RUNNER_TEMP/packages"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ matrix.arch }}
+          path: ${{ runner.temp }}/packages/*
+          if-no-files-found: error
+
+  publish:
+    needs: [upstream, build]
+    if: needs.upstream.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.upstream.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          cp artifacts/openwrt-aarch64_cortex-a72/*.ipk dist/
+          cp artifacts/openwrt-aarch64_cortex-a53/magpie-*.apk "dist/magpie-${VERSION}-aarch64_cortex-a53.apk"
+          cp artifacts/openwrt-aarch64_generic/magpie-*.apk "dist/magpie-${VERSION}-aarch64_generic.apk"
+          cp artifacts/openwrt-aarch64_cortex-a53/luci-app-magpie-*.apk dist/
+          (cd dist && sha256sum *.apk *.ipk > SHA256SUMS)
+          if ! gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release create "v$VERSION" --target "$GITHUB_SHA" --title "Magpie v$VERSION for OpenWrt" --notes "Packages contain the official yetone/magpie v$VERSION ARM64 CLI binary. The binary digest and GitHub build attestation were verified in Actions."
+          fi
+          gh release upload "v$VERSION" dist/* --clobber

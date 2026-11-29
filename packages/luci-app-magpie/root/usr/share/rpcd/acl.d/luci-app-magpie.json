@@ -1,0 +1,13 @@
+{
+	"luci-app-magpie": {
+		"description": "Manage the Magpie service",
+		"read": {
+			"ubus": { "service": [ "list" ] },
+			"uci": [ "magpie" ]
+		},
+		"write": {
+			"uci": [ "magpie" ],
+			"file": { "/etc/init.d/magpie": [ "exec" ] }
+		}
+	}
+}

@@ -1,0 +1,149 @@
+#!/bin/sh
+set -eu
+umask 077
+
+# opkg replaces this file during an update. Run a private copy so the shell
+# keeps executing the same script even if the installed file is replaced.
+if [ -z "${MAGPIE_UPDATE_RUNFILE:-}" ]; then
+	runfile=$(mktemp /tmp/magpie-update-run.XXXXXX)
+	cp "$0" "$runfile"
+	chmod 700 "$runfile"
+	export MAGPIE_UPDATE_RUNFILE="$runfile"
+	exec /bin/sh "$runfile" "$@"
+fi
+case "$MAGPIE_UPDATE_RUNFILE" in /tmp/magpie-update-run.*) ;; *) exit 2 ;; esac
+work=''
+cleanup() { [ -z "$work" ] || rm -rf "$work"; rm -f "$MAGPIE_UPDATE_RUNFILE"; }
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+# OpenWrt 24.10 on Cortex-A72. Downloaded IPKs contain the unchanged official
+# CLI binary, packaged by oroliy/luci-app-magpie after verifying its origin.
+mode=${1:---check}
+case "$mode" in --check|--run) ;; *) echo 'Usage: magpie-package-update [--check|--run]' >&2; exit 2 ;; esac
+if [ "$mode" = --run ] && [ "$(uci -q get magpie.main.auto_update || true)" != 1 ]; then exit 0; fi
+command -v opkg >/dev/null || { echo 'Automatic updates require opkg' >&2; exit 1; }
+opkg print-architecture | grep -q '^arch aarch64_cortex-a72 ' || { echo 'Unsupported opkg architecture' >&2; exit 1; }
+
+mkdir -p /var/lock
+exec 9>/var/lock/magpie-package-update.lock
+flock -n 9 || { echo 'Another package update is running' >&2; exit 1; }
+work=$(mktemp -d /tmp/magpie-update.XXXXXX)
+fetch() { curl -fLsS --connect-timeout 15 --max-time 240 --retry 2 -o "$2" "$1"; }
+
+fetch https://api.github.com/repos/yetone/magpie/releases/latest "$work/upstream.json"
+tag=$(jsonfilter -i "$work/upstream.json" -e '@.tag_name')
+printf '%s\n' "$tag" | grep -Eq '^v[0-9]+(\.[0-9]+)+$' || { echo 'Invalid upstream release tag' >&2; exit 1; }
+version=${tag#v}
+current=$(opkg status magpie | sed -n 's/^Version: //p')
+luci_current=$(opkg status luci-app-magpie | sed -n 's/^Version: //p')
+[ -n "$current" ] && [ "$current" = "$luci_current" ] || { echo 'Magpie and LuCI versions do not match' >&2; exit 1; }
+if ! opkg compare-versions "$version-r1" '>>' "$current"; then
+	echo "Installed package $current is not older than upstream $tag"
+	exit 0
+fi
+echo "Upstream $tag is newer than installed $current"
+[ "$mode" = --run ] || exit 0
+[ "$(uci -q get magpie.main.enabled || true)" = 1 ] && /etc/init.d/magpie running || { echo 'Service is not running; update deferred' >&2; exit 1; }
+
+old_version=${current%-r1}
+[ "$old_version-r1" = "$current" ] || { echo 'Installed version is not a supported release' >&2; exit 1; }
+printf '%s\n' "$old_version" | grep -Eq '^[0-9]+(\.[0-9]+)+$' || exit 1
+download_release() {
+	v=$1
+	d=$2
+	mkdir -p "$d"
+	base="https://github.com/oroliy/luci-app-magpie/releases/download/v$v"
+	fetch "$base/SHA256SUMS" "$d/SHA256SUMS"
+	for name in "magpie_${v}-r1_aarch64_cortex-a72.ipk" "luci-app-magpie_${v}-r1_all.ipk"; do
+		fetch "$base/$name" "$d/$name"
+		line=$(grep -F "  $name" "$d/SHA256SUMS" || true)
+		[ "$(printf '%s\n' "$line" | wc -l)" -eq 1 ] && [ -n "$line" ] || { echo 'Missing checksum' >&2; exit 1; }
+		(cd "$d" && printf '%s\n' "$line" | sha256sum -c -)
+	done
+}
+download_release "$version" "$work/new"
+download_release "$old_version" "$work/old"
+
+addr=$(uci -q get magpie.main.gateway_addr || true)
+[ -n "$addr" ] || addr=127.0.0.1:3425
+case "$addr" in 0.0.0.0:*) addr="127.0.0.1:${addr#*:}" ;; esac
+printf '%s\n' "$addr" | grep -Eq '^[0-9.]+:[0-9]+$' || { echo 'Automatic updates currently require an IPv4 gateway address' >&2; exit 1; }
+health() {
+	i=0
+	while [ "$i" -lt 32 ]; do
+		key=$(jsonfilter -i /etc/magpie/config/magpie/caller-keys.json -e "@[$i].secret" 2>/dev/null || true)
+		off=$(jsonfilter -i /etc/magpie/config/magpie/caller-keys.json -e "@[$i].off" 2>/dev/null || true)
+		browser=$(jsonfilter -i /etc/magpie/config/magpie/caller-keys.json -e "@[$i].browser" 2>/dev/null || true)
+		[ -n "$key" ] || break
+		case "$key" in *[!A-Za-z0-9._~+/-]*) i=$((i+1)); continue ;; esac
+		if [ "$off" != true ] && [ "$browser" != true ]; then
+			code=$(printf 'header = "Authorization: Bearer %s"\n' "$key" | curl -q -sS --config - --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' "http://$addr/v1/models" 2>/dev/null || true)
+			[ "$code" = 200 ] && return 0
+		fi
+		i=$((i+1))
+	done
+	return 1
+}
+web_health() {
+	[ "$(uci -q get magpie.main.web || true)" = 1 ] || return 0
+	[ -r /etc/magpie/web.key ] || { echo 'Web key file is needed for update verification' >&2; return 1; }
+	web_key=$(cat /etc/magpie/web.key)
+	case "$web_key" in ''|*[!A-Za-z0-9._~+-]*) return 1 ;; esac
+	web_addr=$(uci -q get magpie.main.web_addr || true)
+	[ -n "$web_addr" ] || web_addr=127.0.0.1:3430
+	case "$web_addr" in 0.0.0.0:*) web_addr="127.0.0.1:${web_addr#*:}" ;; esac
+	printf '%s\n' "$web_addr" | grep -Eq '^[0-9.]+:[0-9]+$' || return 1
+	code=$(printf 'url = "http://%s/?k=%s"\n' "$web_addr" "$web_key" | curl -q -sS --config - --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' 2>/dev/null || true)
+	[ "$code" = 303 ] || [ "$code" = 302 ]
+}
+health && web_health || { echo 'Existing gateway or web authentication failed; update deferred' >&2; exit 1; }
+
+backup="/etc/magpie-update-backups/$(date +%Y%m%d-%H%M%S)-$$"
+mkdir -p "$backup"
+chmod 700 /etc/magpie-update-backups "$backup"
+cp "$work/old/"*.ipk "$backup/"
+stopped=0
+complete=0
+mutation_started=0
+rollback() {
+	status=$?
+	trap - EXIT HUP INT TERM
+	if [ "$stopped" = 1 ] && [ "$complete" = 0 ]; then
+		echo "Update failed; restoring $current from $backup" >&2
+		/etc/init.d/magpie stop >/dev/null 2>&1 || true
+		if [ "$mutation_started" = 1 ]; then
+			if mkdir "$backup/restore" && tar -xzf "$backup/state.tar.gz" -C "$backup/restore" && mv /etc/magpie "$backup/failed-state"; then
+				if ! mv "$backup/restore/magpie" /etc/magpie; then
+					mv "$backup/failed-state" /etc/magpie || echo 'Could not restore original state directory' >&2
+				fi
+			else
+				echo 'Could not restore state; inspect the backup before continuing' >&2
+			fi
+			cp "$backup/magpie.uci" /etc/config/magpie || echo 'Could not restore UCI settings' >&2
+			opkg install --force-downgrade "$backup/"*.ipk || echo 'Rollback package installation failed' >&2
+		fi
+		/etc/init.d/magpie start || echo 'Rollback service start failed' >&2
+	fi
+	cleanup
+	exit "$status"
+}
+trap rollback EXIT
+stopped=1
+/etc/init.d/magpie stop
+for i in 1 2 3 4 5 6 7 8 9 10; do /etc/init.d/magpie running || break; sleep 1; done
+if /etc/init.d/magpie running; then echo 'Service did not stop' >&2; exit 1; fi
+tar -czf "$backup/state.tar.gz" -C /etc magpie
+cp /etc/config/magpie "$backup/magpie.uci"
+tar -tzf "$backup/state.tar.gz" >/dev/null
+mutation_started=1
+opkg install "$work/new/"*.ipk
+[ "$(opkg status magpie | sed -n 's/^Version: //p')" = "$version-r1" ] || exit 1
+[ "$(opkg status luci-app-magpie | sed -n 's/^Version: //p')" = "$version-r1" ] || exit 1
+/etc/init.d/magpie start
+ready=0
+for i in 1 2 3 4 5 6 7 8 9 10; do if health && web_health; then ready=1; break; fi; sleep 3; done
+[ "$ready" = 1 ] || { echo 'Updated gateway or web page failed authentication check' >&2; exit 1; }
+complete=1
+echo "Updated to $version-r1; rollback backup: $backup"
+logger -t magpie-package-update "Updated to $version-r1; rollback backup: $backup"

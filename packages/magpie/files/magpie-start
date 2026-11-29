@@ -1,0 +1,8 @@
+#!/bin/sh
+
+# Keep a persistent web key outside UCI and procd's public service metadata.
+if [ -r /etc/magpie/web.key ]; then
+	IFS= read -r MAGPIE_WEB_KEY < /etc/magpie/web.key
+	export MAGPIE_WEB_KEY
+fi
+exec /usr/bin/magpie "$@"
