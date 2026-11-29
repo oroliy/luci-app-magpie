@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.release.outputs.version }}
+      revision: ${{ steps.release.outputs.revision }}
       digest: ${{ steps.release.outputs.digest }}
       build: ${{ steps.release.outputs.build }}
     steps:
@@ -39,8 +40,12 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Missing upstream asset digest" >&2; exit 1; }
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           echo "digest=${digest#sha256:}" >> "$GITHUB_OUTPUT"
-          if gh release view "$tag" --json assets > existing.json 2>/dev/null && \
-            jq -e --arg v "${tag#v}" '[.assets[].name] as $a | ["SHA256SUMS", "magpie_\($v)-r1_aarch64_cortex-a72.ipk", "luci-app-magpie_\($v)-r1_all.ipk", "magpie-\($v)-aarch64_cortex-a53.apk", "magpie-\($v)-aarch64_generic.apk", "luci-app-magpie-\($v)-r1.apk"] | all(. as $n | $a | index($n) != null)' existing.json >/dev/null; then
+          revision=$(cat PACKAGE_RELEASE)
+          [[ "$revision" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid package revision' >&2; exit 1; }
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          package_tag="$tag-r$revision"
+          if gh release view "$package_tag" --json assets > existing.json 2>/dev/null && \
+            jq -e --arg v "${tag#v}" --arg r "$revision" '[.assets[].name] as $a | ["SHA256SUMS", "magpie_\($v)-r\($r)_aarch64_cortex-a72.ipk", "luci-app-magpie_\($v)-r\($r)_all.ipk", "magpie-\($v)-r\($r)-aarch64_cortex-a53.apk", "magpie-\($v)-r\($r)-aarch64_generic.apk", "luci-app-magpie-\($v)-r\($r).apk"] | all(. as $n | $a | index($n) != null)' existing.json >/dev/null; then
             echo 'build=false' >> "$GITHUB_OUTPUT"
           else
             echo 'build=true' >> "$GITHUB_OUTPUT"
@@ -83,6 +88,7 @@ jobs:
           SDK_SHA: ${{ matrix.sha256 }}
           OPENWRT_RELEASE: ${{ matrix.release }}
           VERSION: ${{ needs.upstream.outputs.version }}
+          REVISION: ${{ needs.upstream.outputs.revision }}
           BINARY_SHA: ${{ needs.upstream.outputs.digest }}
         run: |
           set -euo pipefail
@@ -118,15 +124,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.upstream.outputs.version }}
+          REVISION: ${{ needs.upstream.outputs.revision }}
         run: |
           set -euo pipefail
           mkdir dist
           cp artifacts/openwrt-aarch64_cortex-a72/*.ipk dist/
-          cp artifacts/openwrt-aarch64_cortex-a53/magpie-*.apk "dist/magpie-${VERSION}-aarch64_cortex-a53.apk"
-          cp artifacts/openwrt-aarch64_generic/magpie-*.apk "dist/magpie-${VERSION}-aarch64_generic.apk"
+          cp artifacts/openwrt-aarch64_cortex-a53/magpie-*.apk "dist/magpie-${VERSION}-r${REVISION}-aarch64_cortex-a53.apk"
+          cp artifacts/openwrt-aarch64_generic/magpie-*.apk "dist/magpie-${VERSION}-r${REVISION}-aarch64_generic.apk"
           cp artifacts/openwrt-aarch64_cortex-a53/luci-app-magpie-*.apk dist/
           (cd dist && sha256sum *.apk *.ipk > SHA256SUMS)
-          if ! gh release view "v$VERSION" >/dev/null 2>&1; then
-            gh release create "v$VERSION" --target "$GITHUB_SHA" --title "Magpie v$VERSION for OpenWrt" --notes "Packages contain the official yetone/magpie v$VERSION ARM64 CLI binary. The binary digest and GitHub build attestation were verified in Actions."
+          if ! gh release view "v$VERSION-r$REVISION" >/dev/null 2>&1; then
+            gh release create "v$VERSION-r$REVISION" --target "$GITHUB_SHA" --title "Magpie v$VERSION for OpenWrt (r$REVISION)" --notes "Packages contain the official yetone/magpie v$VERSION ARM64 CLI binary. The binary digest and GitHub build attestation were verified in Actions."
           fi
-          gh release upload "v$VERSION" dist/* --clobber
+          gh release upload "v$VERSION-r$REVISION" dist/* --clobber

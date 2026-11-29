@@ -8,7 +8,9 @@ Actions checks the upstream asset's SHA-256 and verifies its build attestation
 against `yetone/magpie-releases` before packaging it.
 
 The scheduled workflow checks for an upstream release every six hours and
-publishes matching OpenWrt packages here. A manual run can also check. The
+publishes matching OpenWrt packages here as `v<upstream>-r<package revision>`.
+Increase `PACKAGE_RELEASE` when packaging changes need a new revision for an
+unchanged upstream version. A manual run can also check. The
 current release matrix provides OpenWrt 24.10 Cortex-A72 IPKs and OpenWrt
 25.12 Cortex-A53 and generic ARM64 APKs; the LuCI package is architecture
 independent. These are not signed by an OpenWrt package feed key.
@@ -34,9 +36,11 @@ CLIs require Node.js, Bun or a glibc environment, which are not bundled.
 
 On OpenWrt 24.10 `aarch64_cortex-a72` with an IPv4 gateway address, the LuCI
 automatic-update option enables a six-hour cron check. Cron must be enabled
-and running. The check compares the installed package version to the official
-upstream release; it waits if matching packages are not published here yet.
-The updater verifies package hashes against this repo's release checksum file,
+and running. The updater selects the highest published package version not
+newer than the official release, so an upstream release arriving during a
+build does not prevent installation of the most recent completed package.
+It verifies the packaged executable against that exact official release's
+SHA-256 as well as checking package hashes against this repo's checksum file,
 keeps the installed release's IPKs and a root-only state backup under
 `/etc/magpie-update-backups`, then installs with opkg and checks authenticated
 gateway access. If installation or health checking fails it attempts to roll

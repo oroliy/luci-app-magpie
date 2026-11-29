@@ -32,38 +32,69 @@ work=$(mktemp -d /tmp/magpie-update.XXXXXX)
 fetch() { curl -fLsS --connect-timeout 15 --max-time 240 --retry 2 -o "$2" "$1"; }
 
 fetch https://api.github.com/repos/yetone/magpie/releases/latest "$work/upstream.json"
-tag=$(jsonfilter -i "$work/upstream.json" -e '@.tag_name')
-printf '%s\n' "$tag" | grep -Eq '^v[0-9]+(\.[0-9]+)+$' || { echo 'Invalid upstream release tag' >&2; exit 1; }
-version=${tag#v}
+upstream_tag=$(jsonfilter -i "$work/upstream.json" -e '@.tag_name')
+printf '%s\n' "$upstream_tag" | grep -Eq '^v[0-9]+(\.[0-9]+)+$' || { echo 'Invalid upstream release tag' >&2; exit 1; }
+upstream_version=${upstream_tag#v}
+fetch 'https://api.github.com/repos/oroliy/luci-app-magpie/releases?per_page=100' "$work/packages.json"
+package_tag=''
+version=''
+revision=''
+for candidate in $(jsonfilter -i "$work/packages.json" -e '@[@.prerelease=false].tag_name'); do
+	printf '%s\n' "$candidate" | grep -Eq '^v[0-9]+(\.[0-9]+)+(-r[1-9][0-9]*)?$' || continue
+	candidate_version=${candidate#v}
+	case "$candidate_version" in *-r*) candidate_revision=${candidate_version##*-r}; candidate_version=${candidate_version%-r*} ;; *) candidate_revision=1 ;; esac
+	opkg compare-versions "$candidate_version-r1" '>>' "$upstream_version-r1" && continue
+	if [ -z "$package_tag" ] || opkg compare-versions "$candidate_version-r$candidate_revision" '>>' "$version-r$revision"; then
+		package_tag=$candidate
+		version=$candidate_version
+		revision=$candidate_revision
+	fi
+done
+[ -n "$package_tag" ] || { echo 'No packaged official version is available' >&2; exit 1; }
+fetch "https://api.github.com/repos/oroliy/luci-app-magpie/releases/tags/$package_tag" "$work/package.json"
+[ "$(jsonfilter -i "$work/package.json" -e '@.draft')" = false ] && \
+	[ "$(jsonfilter -i "$work/package.json" -e '@.prerelease')" = false ] || { echo 'Package release is draft or prerelease' >&2; exit 1; }
 current=$(opkg status magpie | sed -n 's/^Version: //p')
 luci_current=$(opkg status luci-app-magpie | sed -n 's/^Version: //p')
 [ -n "$current" ] && [ "$current" = "$luci_current" ] || { echo 'Magpie and LuCI versions do not match' >&2; exit 1; }
-if ! opkg compare-versions "$version-r1" '>>' "$current"; then
-	echo "Installed package $current is not older than upstream $tag"
+if ! opkg compare-versions "$version-r$revision" '>>' "$current"; then
+	echo "Installed package $current is not older than packaged $package_tag (official latest $upstream_tag)"
 	exit 0
 fi
-echo "Upstream $tag is newer than installed $current"
+echo "Packaged $package_tag is newer than installed $current (official latest $upstream_tag)"
 [ "$mode" = --run ] || exit 0
 [ "$(uci -q get magpie.main.enabled || true)" = 1 ] && /etc/init.d/magpie running || { echo 'Service is not running; update deferred' >&2; exit 1; }
 
-old_version=${current%-r1}
-[ "$old_version-r1" = "$current" ] || { echo 'Installed version is not a supported release' >&2; exit 1; }
+old_version=${current%-r*}
+old_revision=${current##*-r}
+[ "$old_version-r$old_revision" = "$current" ] || { echo 'Installed version is not a supported release' >&2; exit 1; }
 printf '%s\n' "$old_version" | grep -Eq '^[0-9]+(\.[0-9]+)+$' || exit 1
+printf '%s\n' "$old_revision" | grep -Eq '^[1-9][0-9]*$' || exit 1
+if [ "$old_revision" = 1 ]; then old_tag="v$old_version"; else old_tag="v$old_version-r$old_revision"; fi
+fetch "https://api.github.com/repos/yetone/magpie/releases/tags/v$version" "$work/official.json"
+official_digest=$(jsonfilter -i "$work/official.json" -e '@.assets[@.name="magpie-cli-linux-arm64"].digest')
+printf '%s\n' "$official_digest" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo 'Missing official binary digest' >&2; exit 1; }
+official_sha=${official_digest#sha256:}
 download_release() {
 	v=$1
-	d=$2
+	r=$2
+	t=$3
+	d=$4
 	mkdir -p "$d"
-	base="https://github.com/oroliy/luci-app-magpie/releases/download/v$v"
+	base="https://github.com/oroliy/luci-app-magpie/releases/download/$t"
 	fetch "$base/SHA256SUMS" "$d/SHA256SUMS"
-	for name in "magpie_${v}-r1_aarch64_cortex-a72.ipk" "luci-app-magpie_${v}-r1_all.ipk"; do
+	for name in "magpie_${v}-r${r}_aarch64_cortex-a72.ipk" "luci-app-magpie_${v}-r${r}_all.ipk"; do
 		fetch "$base/$name" "$d/$name"
 		line=$(grep -F "  $name" "$d/SHA256SUMS" || true)
 		[ "$(printf '%s\n' "$line" | wc -l)" -eq 1 ] && [ -n "$line" ] || { echo 'Missing checksum' >&2; exit 1; }
 		(cd "$d" && printf '%s\n' "$line" | sha256sum -c -)
 	done
 }
-download_release "$version" "$work/new"
-download_release "$old_version" "$work/old"
+download_release "$version" "$revision" "$package_tag" "$work/new"
+download_release "$old_version" "$old_revision" "$old_tag" "$work/old"
+package_file="$work/new/magpie_${version}-r${revision}_aarch64_cortex-a72.ipk"
+binary_sha=$(tar -xzOf "$package_file" ./data.tar.gz | tar -xzOf - ./usr/bin/magpie | sha256sum | cut -d' ' -f1)
+[ "$binary_sha" = "$official_sha" ] || { echo 'Packaged binary does not match the official release' >&2; exit 1; }
 
 addr=$(uci -q get magpie.main.gateway_addr || true)
 [ -n "$addr" ] || addr=127.0.0.1:3425
@@ -138,12 +169,12 @@ cp /etc/config/magpie "$backup/magpie.uci"
 tar -tzf "$backup/state.tar.gz" >/dev/null
 mutation_started=1
 opkg install "$work/new/"*.ipk
-[ "$(opkg status magpie | sed -n 's/^Version: //p')" = "$version-r1" ] || exit 1
-[ "$(opkg status luci-app-magpie | sed -n 's/^Version: //p')" = "$version-r1" ] || exit 1
+[ "$(opkg status magpie | sed -n 's/^Version: //p')" = "$version-r$revision" ] || exit 1
+[ "$(opkg status luci-app-magpie | sed -n 's/^Version: //p')" = "$version-r$revision" ] || exit 1
 /etc/init.d/magpie start
 ready=0
 for i in 1 2 3 4 5 6 7 8 9 10; do if health && web_health; then ready=1; break; fi; sleep 3; done
 [ "$ready" = 1 ] || { echo 'Updated gateway or web page failed authentication check' >&2; exit 1; }
 complete=1
-echo "Updated to $version-r1; rollback backup: $backup"
-logger -t magpie-package-update "Updated to $version-r1; rollback backup: $backup"
+echo "Updated to $version-r$revision; rollback backup: $backup"
+logger -t magpie-package-update "Updated to $version-r$revision; rollback backup: $backup"
