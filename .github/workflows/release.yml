@@ -22,6 +22,9 @@ jobs:
       digest: ${{ steps.release.outputs.digest }}
       build: ${{ steps.release.outputs.build }}
     steps:
+      - uses: actions/checkout@v4
+      - name: Test update and rollback
+        run: python3 -m unittest discover -s tests -v
       - name: Find the latest official release
         id: release
         env:
@@ -36,7 +39,8 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Missing upstream asset digest" >&2; exit 1; }
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           echo "digest=${digest#sha256:}" >> "$GITHUB_OUTPUT"
-          if gh release view "$tag" --json assets -q '.assets | length' 2>/dev/null | grep -qx '[5-9][0-9]*'; then
+          if gh release view "$tag" --json assets > existing.json 2>/dev/null && \
+            jq -e --arg v "${tag#v}" '[.assets[].name] as $a | ["SHA256SUMS", "magpie_\($v)-r1_aarch64_cortex-a72.ipk", "luci-app-magpie_\($v)-r1_all.ipk", "magpie-\($v)-aarch64_cortex-a53.apk", "magpie-\($v)-aarch64_generic.apk", "luci-app-magpie-\($v)-r1.apk"] | all(. as $n | $a | index($n) != null)' existing.json >/dev/null; then
             echo 'build=false' >> "$GITHUB_OUTPUT"
           else
             echo 'build=true' >> "$GITHUB_OUTPUT"
