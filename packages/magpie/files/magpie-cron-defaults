@@ -4,7 +4,7 @@ mkdir -p /etc/crontabs
 touch /etc/crontabs/root
 chmod 600 /etc/crontabs/root
 if ! grep -Fq '/usr/sbin/magpie-package-update --run' /etc/crontabs/root; then
-	printf '\n17 */6 * * * /usr/sbin/magpie-package-update --run\n' >> /etc/crontabs/root
+	printf '\n17 */6 * * * /usr/sbin/magpie-package-update --run 2>&1 | logger -t magpie-package-update\n' >> /etc/crontabs/root
 fi
 if /etc/init.d/cron running >/dev/null 2>&1; then
 	/etc/init.d/cron reload >/dev/null 2>&1 || true

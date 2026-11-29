@@ -86,11 +86,11 @@ jobs:
           BINARY_SHA: ${{ needs.upstream.outputs.digest }}
         run: |
           set -euo pipefail
-          curl -fL --retry 3 "https://downloads.openwrt.org/releases/$OPENWRT_RELEASE/targets/$TARGET/$SDK" -o "$RUNNER_TEMP/sdk.tar.zst"
+          curl -fL --retry 3 --connect-timeout 30 --max-time 600 "https://downloads.openwrt.org/releases/$OPENWRT_RELEASE/targets/$TARGET/$SDK" -o "$RUNNER_TEMP/sdk.tar.zst"
           echo "$SDK_SHA  $RUNNER_TEMP/sdk.tar.zst" | sha256sum -c -
           mkdir "$RUNNER_TEMP/sdk"
           tar --zstd -xf "$RUNNER_TEMP/sdk.tar.zst" -C "$RUNNER_TEMP/sdk" --strip-components=1
-          curl -fL --retry 3 "https://github.com/yetone/magpie/releases/download/v$VERSION/magpie-cli-linux-arm64" -o "$RUNNER_TEMP/magpie"
+          curl -fL --retry 3 --connect-timeout 30 --max-time 600 "https://github.com/yetone/magpie/releases/download/v$VERSION/magpie-cli-linux-arm64" -o "$RUNNER_TEMP/magpie"
           echo "$BINARY_SHA  $RUNNER_TEMP/magpie" | sha256sum -c -
           gh attestation verify "$RUNNER_TEMP/magpie" -R yetone/magpie-releases
       - name: Package the official binary
