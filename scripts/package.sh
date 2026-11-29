@@ -22,3 +22,19 @@ make package/magpie/compile package/luci-app-magpie/compile MAGPIE_VERSION="$ver
 find bin/packages -type f \( -name "magpie-$version-r1.apk" -o -name "luci-app-magpie-$version-r1.apk" -o -name "magpie_${version}-r1_*.ipk" -o -name "luci-app-magpie_${version}-r1_*.ipk" \) -exec cp {} "$output/" \;
 test -n "$(find "$output" -maxdepth 1 -name "magpie*$version*" -print -quit)"
 test -n "$(find "$output" -maxdepth 1 -name "luci-app-magpie*$version*" -print -quit)"
+
+# Ensure the SDK did not alter the official binary while packaging it.
+verify=$(mktemp -d)
+trap 'rm -rf "$verify"' EXIT HUP INT TERM
+ipk=$(find "$output" -maxdepth 1 -name "magpie_${version}-r1_*.ipk" -print -quit)
+apk=$(find "$output" -maxdepth 1 -name "magpie-${version}-r1.apk" -print -quit)
+if [ -n "$ipk" ]; then
+	tar -xzf "$ipk" -C "$verify"
+	tar -xzf "$verify/data.tar.gz" -C "$verify"
+elif [ -n "$apk" ]; then
+	"$sdk/staging_dir/host/bin/apk" extract --allow-untrusted --no-chown --destination "$verify" "$apk"
+else
+	echo 'Missing Magpie package' >&2
+	exit 1
+fi
+cmp "$binary" "$verify/usr/bin/magpie"

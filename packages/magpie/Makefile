@@ -7,6 +7,9 @@ PKG_LICENSE:=MIT
 
 include $(INCLUDE_DIR)/package.mk
 
+# Preserve the official binary byte-for-byte, including its attestation hash.
+RSTRIP:=:
+
 define Package/magpie
   SECTION:=net
   CATEGORY:=Network
