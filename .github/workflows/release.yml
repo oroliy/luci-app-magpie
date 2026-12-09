@@ -92,7 +92,7 @@ jobs:
           BINARY_SHA: ${{ needs.upstream.outputs.digest }}
         run: |
           set -euo pipefail
-          curl -fL --retry 3 --connect-timeout 30 --max-time 600 "https://downloads.openwrt.org/releases/$OPENWRT_RELEASE/targets/$TARGET/$SDK" -o "$RUNNER_TEMP/sdk.tar.zst"
+          curl -fsSL --http1.1 --retry 3 --retry-all-errors --connect-timeout 30 --max-time 600 "https://downloads.openwrt.org/releases/$OPENWRT_RELEASE/targets/$TARGET/$SDK" -o "$RUNNER_TEMP/sdk.tar.zst"
           echo "$SDK_SHA  $RUNNER_TEMP/sdk.tar.zst" | sha256sum -c -
           mkdir "$RUNNER_TEMP/sdk"
           tar --zstd -xf "$RUNNER_TEMP/sdk.tar.zst" -C "$RUNNER_TEMP/sdk" --strip-components=1
