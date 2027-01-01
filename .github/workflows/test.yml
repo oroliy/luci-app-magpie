@@ -1,0 +1,16 @@
+name: Test package tooling
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test SDK transport, update and rollback
+        run: python3 -m unittest discover -s tests -v
